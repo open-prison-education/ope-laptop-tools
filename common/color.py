@@ -336,9 +336,13 @@ def p(txt="", end=True, out=None, debug_level=0, log_level=0,
         # Add a line feed when appropriate
         if end is True:
             txt += "\r\n"
-        out.write(txt)
-        
-        out.flush()
+        try:
+            out.write(txt)
+            out.flush()
+        except Exception:
+            # Console output is best effort (stdout can be None in a service) - it
+            # must never stop the message from reaching the log file below.
+            pass
 
     # Make sure the logger has a chance to init
     init_logger()

@@ -1,5 +1,18 @@
 # Release Log
 
+## 26.12.10.0
+### OPEService:
+- Fixed a startup race where the command queue thread could crash with `AttributeError: 'OPEService' object has no attribute 'isAlive'`, silently stopping screenshots, SMC pings, NIC scans, student logouts, permission resets, settings reloads and device events until the next service start. The login monitor thread had the same race
+- Worker thread failures are now logged to `ope-service.log` with a full traceback and to the Windows Application event log, instead of only to the win32trace channel
+- Added a watchdog to the main loop that restarts a dead command queue or login monitor thread (at most once a minute per thread) and reports a command queue thread that is stuck for more than 15 minutes
+- The command queue thread logs a heartbeat on its first loop pass and every 10 minutes (`Command queue heartbeat: N commands run since the last heartbeat, M queued`), so the log shows whether it is alive
+- Service shutdown now joins both worker threads; removed the call to `Thread.stop()`, which doesn't exist
+- Login events with no string inserts are skipped instead of aborting the rest of that batch of events
+- Added OPEService tests (`opeService\tests`)
+### mgmt modules (via common module update):
+- `EventLog` is now thread safe; log lines from concurrent threads could be dropped or duplicated
+- `p()` still writes to the log file when console output fails (e.g. no stdout in a service)
+
 ## 26.7.30
 ### credential script and mgmt module (via common module update):
 - Enhanced `check_adsi` to validate that the AD user's display name is not empty or whitespace before returning success
