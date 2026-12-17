@@ -36,7 +36,6 @@ LOG_DIR = tempfile.mkdtemp(prefix="opeservice-tests-")
 from common import util  # noqa: E402
 util.LOG_FOLDER = LOG_DIR
 
-import win32event  # noqa: E402
 import win32serviceutil  # noqa: E402
 from common import color  # noqa: E402
 from mgmt.mgmt_EventLog import EventLog  # noqa: E402
@@ -58,6 +57,9 @@ def setUpModule():
 
 def tearDownModule():
     sys.stdout = _REAL_STDOUT
+    # clear the event log queue before Python exits.
+    with svc_module.LOGGER._queue_lock:
+        svc_module.LOGGER.log_messages_win.clear()
     import logging
     logging.shutdown()
     shutil.rmtree(LOG_DIR, ignore_errors=True)
