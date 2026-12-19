@@ -7,6 +7,8 @@ import socket
 
 import win32evtlog
 import win32ts
+import pywintypes
+import winerror
 import win32timezone
 import traceback
 import threading
@@ -96,6 +98,9 @@ class OPEService(win32serviceutil.ServiceFramework):
 
     # GUID to subscribe to - we wan't USB events
     GUID_DEVINTERFACE_USB_DEVICE = "{A5DCBF10-6530-11D2-901F-00C04FB951ED}"
+
+    # Power events that mean we just woke up - devices may have changed while asleep.
+    _RESUME_POWER_EVENTS = (win32con.PBT_APMRESUMESUSPEND, win32con.PBT_APMRESUMEAUTOMATIC)
     
     # Track last time the command was run
     _COMMAND_NEXT_RUN_TIMES = {}
@@ -357,20 +362,36 @@ class OPEService(win32serviceutil.ServiceFramework):
             # Shouldn't be scheduling a command that doesn't exist?
             p("Trying to schedule a bad command to run? " + command_name, log_level=1)
 
+    @staticmethod
+    def open_security_log():
+        # Open the Security event log positioned at its newest record, so the
+        # sequential reads that follow only return events written from now on.
+        handle = win32evtlog.OpenEventLog('localhost', 'Security')
+        try:
+            total = win32evtlog.GetNumberOfEventLogRecords(handle)
+            if total > 0:
+                newest = win32evtlog.GetOldestEventLogRecord(handle) + total - 1
+                # Returns the newest existing record - old news, so it is dropped
+                win32evtlog.ReadEventLog(handle,
+                    win32evtlog.EVENTLOG_SEEK_READ | win32evtlog.EVENTLOG_FORWARDS_READ, newest)
+        except Exception:
+            win32evtlog.CloseEventLog(handle)
+            raise
+        return handle
+
     def monitor_login_events_thread(self):
-        server = 'localhost'  # Can be 'localhost' or the name of a remote computer
-        logtype = 'Security'
         event_id = 4624  # Event ID for successful login
 
         handle = None
         crashed = False
         try:
-            # Open a handle to the Security event log
-            handle = win32evtlog.OpenEventLog(server, logtype)
+            handle = OPEService.open_security_log()
             #p(f"Thread Handle: {handle}", log_level=3)
             # Make sure to flush logs to the win event log system
             #LOGGER.flush_win_logs()
-            flags = win32evtlog.EVENTLOG_BACKWARDS_READ | win32evtlog.EVENTLOG_SEQUENTIAL_READ
+            # Must read forwards: a backwards read stops at the oldest record and
+            # never returns events written after that.
+            flags = win32evtlog.EVENTLOG_FORWARDS_READ | win32evtlog.EVENTLOG_SEQUENTIAL_READ
 
             p("Monitor login thread running....", log_level=3)
             while self.isAlive is True:
@@ -458,6 +479,18 @@ class OPEService(win32serviceutil.ServiceFramework):
                             UserAccounts.ProcessLogonEvent(event_info)
                             
                             
+                except pywintypes.error as e:
+                    if e.winerror != winerror.ERROR_EVENTLOG_FILE_CHANGED:
+                        p("}}rbAn error occurred trying to check for login events: " + f"{e}" + "}}xx")
+                    else:
+                        # The log was cleared - this handle will fail every read from now on
+                        p("}}ynSecurity event log was cleared - reopening it}}xx", log_level=2)
+                        try:
+                            win32evtlog.CloseEventLog(handle)
+                        except Exception as ex:
+                            p("Error closing event log handle: " + str(ex), log_level=2)
+                        handle = None
+                        handle = OPEService.open_security_log()
                 except Exception as e:
                     p("}}rbAn error occurred trying to check for login events: " + f"{e}" + "}}xx")
             
@@ -769,10 +802,11 @@ class OPEService(win32serviceutil.ServiceFramework):
     # Override the base class so we can accept additional device events.
     def GetAcceptedControls(self):
         # say we accept them all.
+        # Device events need no flag here - they arrive because of RegisterDeviceNotification.
+        # Don't add SERVICE_CONTROL_* codes: they are not SERVICE_ACCEPT_* bits.
         rc = win32serviceutil.ServiceFramework.GetAcceptedControls(self)
         rc |= win32service.SERVICE_ACCEPT_PARAMCHANGE \
               | win32service.SERVICE_ACCEPT_NETBINDCHANGE \
-              | win32service.SERVICE_CONTROL_DEVICEEVENT \
               | win32service.SERVICE_ACCEPT_HARDWAREPROFILECHANGE \
               | win32service.SERVICE_ACCEPT_POWEREVENT \
               | win32service.SERVICE_ACCEPT_SESSIONCHANGE
@@ -794,6 +828,14 @@ class OPEService(win32serviceutil.ServiceFramework):
         
         return
 
+    @staticmethod
+    def queue_device_event(event_type, info):
+        # Ask for a device_event run - check_device_event_queue fires it once the
+        # events have stopped for _DEVICE_EVENT_DELAY seconds.
+        OPEService._LAST_DEVICE_EVENT = time.time()
+        OPEService._LAST_DEVICE_EVENT_PARAMS = (event_type, info)
+        OPEService._DEVICE_EVENT_NEEDED = True
+
     # All extra events are sent via SvcOtherEx (SvcOther remains as a
     # function taking only the first args for backwards compat)
     def SvcOtherEx(self, control, event_type, data):
@@ -802,9 +844,7 @@ class OPEService(win32serviceutil.ServiceFramework):
         if control == win32service.SERVICE_CONTROL_DEVICEEVENT:
             info = win32gui_struct.UnpackDEV_BROADCAST(data)
             msg = "A device event occurred (queued up running scan_nics): %x - %s" % (event_type, info)
-            OPEService._LAST_DEVICE_EVENT = time.time()
-            OPEService._LAST_DEVICE_EVENT_PARAMS = (event_type, info)
-            OPEService._DEVICE_EVENT_NEEDED = True
+            OPEService.queue_device_event(event_type, info)
             # command will run when it is time
             p("-- Device Event Happended - queued device_event command for later " + msg, log_level=2)
             return
@@ -812,8 +852,11 @@ class OPEService(win32serviceutil.ServiceFramework):
         elif control == win32service.SERVICE_CONTROL_HARDWAREPROFILECHANGE:
             msg = "A hardware profile changed: type=%s, data=%s" % (event_type, data)
         elif control == win32service.SERVICE_CONTROL_POWEREVENT:
-            msg = "A power event: setting %s" % data
-            self.run_command("device_event", (event_type, info), force_run=True)
+            msg = "A power event: type=%x, setting %s" % (event_type, data)
+            # Battery level / AC changes are frequent on a laptop - only resume needs a rescan
+            if event_type in OPEService._RESUME_POWER_EVENTS:
+                OPEService.queue_device_event(event_type, data)
+                msg += " (resumed - queued device_event command for later)"
         elif control == win32service.SERVICE_CONTROL_SESSIONCHANGE:
             # data is a single elt tuple, but this could potentially grow
             # in the future if the win32 struct does

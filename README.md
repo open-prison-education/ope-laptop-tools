@@ -80,7 +80,7 @@ A comprehensive command-line management utility that handles system configuratio
 
 ### 3. OPEService (`OPEService.exe`)
 
-A Windows service that runs in the background to maintain system security and compliance.
+A Windows service that runs in the background to maintain system security and compliance. See [`opeService/README.md`](opeService/README.md) for how it works, its settings, and how to test it.
 
 **Key Features:**
 - Monitors USB device connections

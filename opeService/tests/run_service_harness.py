@@ -31,6 +31,10 @@ Options:
   --restart-interval N   Override OPEService._THREAD_RESTART_MIN_INTERVAL_SEC.
   --real-security-log    Use the real Security event log in the login monitor
                          (needs admin; login events are still not processed).
+  --resume-at N          Send a "resumed from sleep" power event through the
+                         service control handler N seconds after start. The
+                         device event debounce is shortened to 1 second so the
+                         resulting device_event command runs during the run.
 
 The last line printed is `HARNESS_RESULT {json}` with counts taken from the
 service log, plus anything that reached stderr (where unhandled thread
@@ -127,6 +131,8 @@ def _install_fake_security_log(win32evtlog):
     win32evtlog.OpenEventLog = lambda server, logtype: object()
     win32evtlog.ReadEventLog = lambda handle, flags, offset: []
     win32evtlog.CloseEventLog = lambda handle: None
+    win32evtlog.GetNumberOfEventLogRecords = lambda handle: 0
+    win32evtlog.GetOldestEventLogRecord = lambda handle: 0
 
 
 def main():
@@ -139,6 +145,7 @@ def main():
     ap.add_argument("--restart-interval", type=float, default=None)
     ap.add_argument("--real-security-log", action="store_true")
     ap.add_argument("--keep-logs", action="store_true")
+    ap.add_argument("--resume-at", type=float, default=None)
     args = ap.parse_args()
 
     tee = _TeeStderr(sys.stderr)
@@ -199,6 +206,26 @@ def main():
     stopper.daemon = True
     stopper.start()
 
+    control_errors = []
+    if args.resume_at is not None:
+        import win32con
+        import win32service
+        svc_cls._DEVICE_EVENT_DELAY = 1
+        svc_cls._COMMANDS_TO_RUN["check_device_event_queue"]["timer"] = 1
+
+        def send_resume():
+            # Same call pywin32 makes when the SCM delivers a control.
+            try:
+                svc_cls._svc_instance.ServiceCtrlHandlerEx(
+                    win32service.SERVICE_CONTROL_POWEREVENT,
+                    win32con.PBT_APMRESUMEAUTOMATIC, None)
+            except BaseException as ex:  # noqa: BLE001 - report everything
+                control_errors.append(repr(ex))
+
+        resumer = threading.Timer(args.resume_at, send_resume)
+        resumer.daemon = True
+        resumer.start()
+
     started = time.time()
     run_error = None
     try:
@@ -254,6 +281,9 @@ def main():
         "fully_stopped": count("OPEService Fully Stopped"),
         "injected_crashes": crashing_time.crashes if crashing_time else 0,
         "error_lines": sum(1 for line in log_text.splitlines() if " ERROR " in line),
+        "control_errors": control_errors,
+        "power_event_logged": count("A power event"),
+        "device_event_run": count("Running command: device_event"),
     }
 
     if not args.keep_logs:

@@ -36,7 +36,10 @@ LOG_DIR = tempfile.mkdtemp(prefix="opeservice-tests-")
 from common import util  # noqa: E402
 util.LOG_FOLDER = LOG_DIR
 
+import pywintypes  # noqa: E402
+import win32service  # noqa: E402
 import win32serviceutil  # noqa: E402
+import winerror  # noqa: E402
 from common import color  # noqa: E402
 from mgmt.mgmt_EventLog import EventLog  # noqa: E402
 from mgmt.mgmt_RegistrySettings import RegistrySettings  # noqa: E402
@@ -104,6 +107,71 @@ class FakeEvent:
         self.Data = None
 
 
+class FakeSecurityLog:
+    """A Security log that reads like the real one (checked against the Application log):
+    a seek read returns records from that record number on, a sequential read carries
+    on from where the last read stopped, and a backwards handle that has reached the
+    oldest record never returns anything again."""
+
+    def __init__(self, records=()):
+        self.lock = threading.Lock()
+        self.records = []
+        self.positions = {}
+        self.opened = 0
+        self.closed = 0
+        self.fail_next_read = None
+        for event in records:
+            self.append(event)
+
+    def append(self, event):
+        with self.lock:
+            event.RecordNumber = len(self.records) + 1
+            self.records.append(event)
+
+    def open(self, server, logtype):
+        with self.lock:
+            self.opened += 1
+            handle = object()
+            self.positions[handle] = 0
+            return handle
+
+    def close(self, handle):
+        with self.lock:
+            self.closed += 1
+
+    def count(self, handle):
+        return len(self.records)
+
+    def oldest(self, handle):
+        return 1 if self.records else 0
+
+    def read(self, handle, flags, offset):
+        import win32evtlog
+        with self.lock:
+            if self.fail_next_read is not None:
+                ex, self.fail_next_read = self.fail_next_read, None
+                raise ex
+            if flags & win32evtlog.EVENTLOG_BACKWARDS_READ:
+                # Newest to oldest once, then nothing - not even records added later
+                if self.positions[handle] == "done":
+                    return []
+                self.positions[handle] = "done"
+                return list(reversed(self.records))
+            if flags & win32evtlog.EVENTLOG_SEEK_READ:
+                self.positions[handle] = offset - 1
+            batch = self.records[self.positions[handle]:]
+            self.positions[handle] = len(self.records)
+            return batch
+
+    def patch(self, test):
+        for name, fn in (("OpenEventLog", self.open), ("CloseEventLog", self.close),
+                         ("ReadEventLog", self.read), ("GetNumberOfEventLogRecords", self.count),
+                         ("GetOldestEventLogRecord", self.oldest)):
+            patcher = mock.patch.object(svc_module.win32evtlog, name, fn)
+            patcher.start()
+            test.addCleanup(patcher.stop)
+
+
 def logon_inserts(logon_type="2", user="student1"):
     inserts = ["S-1-5-18", "SYSTEM", "NT AUTHORITY", "0x3e7", "S-1-5-21-1", user,
                "DOMAIN", "0x1234", logon_type, "User32", "Negotiate", "TEST", "{0}",
@@ -132,6 +200,8 @@ class ServiceTestCase(unittest.TestCase):
             mock.patch.object(svc_module.win32evtlog, "OpenEventLog", lambda server, logtype: object()),
             mock.patch.object(svc_module.win32evtlog, "ReadEventLog", self._read_event_log),
             mock.patch.object(svc_module.win32evtlog, "CloseEventLog", lambda handle: None),
+            mock.patch.object(svc_module.win32evtlog, "GetNumberOfEventLogRecords", lambda handle: 0),
+            mock.patch.object(svc_module.win32evtlog, "GetOldestEventLogRecord", lambda handle: 0),
             mock.patch.object(svc_module.servicemanager, "LogErrorMsg", self.windows_event_log.append),
             mock.patch.object(svc_module.LOGGER, "flush_win_logs", lambda *a, **k: True),
             mock.patch.dict(OPEService._COMMANDS_TO_RUN, self._harmless_commands(), clear=True),
@@ -181,6 +251,9 @@ class ServiceTestCase(unittest.TestCase):
         OPEService._COMMAND_QUEUE_LAST_ACTIVITY = None
         OPEService._COMMAND_QUEUE_LAST_COMMAND = None
         OPEService._LAST_STALL_WARNING = None
+        OPEService._DEVICE_EVENT_NEEDED = False
+        OPEService._LAST_DEVICE_EVENT = 0
+        OPEService._LAST_DEVICE_EVENT_PARAMS = ()
 
     def new_service(self):
         inst = OPEService(["OPEService"])
@@ -475,6 +548,67 @@ class LoginMonitorTests(ServiceTestCase):
         self.assertTrue(wait_for(lambda: len(self.processed_logons) == 1))
         self.assertEqual(self.processed_logons[0]["TargetUserName"], "student2")
 
+    def test_old_logons_are_not_replayed_and_new_ones_are_seen(self):
+        log = FakeSecurityLog([FakeEvent(logon_inserts("2", "old" + str(n))) for n in range(50)])
+        log.patch(self)
+        self.new_service()
+        self.assertTrue(self.wait_for_log("Monitor login thread running"))
+        time.sleep(1.5)
+        self.assertEqual(self.processed_logons, [], "logons from before the service started were replayed")
+
+        log.append(FakeEvent(logon_inserts("2", "new1")))
+        self.assertTrue(wait_for(lambda: len(self.processed_logons) == 1), "new logon was never seen")
+        log.append(FakeEvent(logon_inserts("10", "new2")))
+        self.assertTrue(wait_for(lambda: len(self.processed_logons) == 2), "second new logon was never seen")
+        time.sleep(1)
+        self.assertEqual([e["TargetUserName"] for e in self.processed_logons], ["new1", "new2"])
+
+    def test_empty_log_still_sees_new_logons(self):
+        log = FakeSecurityLog()
+        log.patch(self)
+        self.new_service()
+        self.assertTrue(self.wait_for_log("Monitor login thread running"))
+        log.append(FakeEvent(logon_inserts("2", "first")))
+        self.assertTrue(wait_for(lambda: len(self.processed_logons) == 1))
+
+    def test_cleared_log_is_reopened(self):
+        log = FakeSecurityLog([FakeEvent(logon_inserts("2", "old"))])
+        log.patch(self)
+        self.new_service()
+        self.assertTrue(self.wait_for_log("Monitor login thread running"))
+
+        log.fail_next_read = pywintypes.error(
+            winerror.ERROR_EVENTLOG_FILE_CHANGED, "ReadEventLog",
+            "The event log file has changed between read operations.")
+        self.assertTrue(self.wait_for_log("Security event log was cleared - reopening it"))
+        self.assertEqual(log.opened, 2)
+        self.assertEqual(log.closed, 1)
+
+        log.append(FakeEvent(logon_inserts("2", "after-clear")))
+        self.assertTrue(wait_for(lambda: len(self.processed_logons) == 1))
+        self.assertEqual(self.processed_logons[0]["TargetUserName"], "after-clear")
+        self.assertTrue(OPEService._MONITOR_LOGIN_THREAD.is_alive())
+        self.assertNotIn("An error occurred trying to check for login events", self.log_text())
+
+    def test_other_read_errors_are_logged_and_the_thread_keeps_going(self):
+        log = FakeSecurityLog()
+        log.patch(self)
+        self.new_service()
+        self.assertTrue(self.wait_for_log("Monitor login thread running"))
+        log.fail_next_read = pywintypes.error(5, "ReadEventLog", "Access is denied.")
+        self.assertTrue(self.wait_for_log("An error occurred trying to check for login events"))
+        self.assertEqual(log.opened, 1)
+        log.append(FakeEvent(logon_inserts("2", "still-works")))
+        self.assertTrue(wait_for(lambda: len(self.processed_logons) == 1))
+
+    def test_handle_is_closed_if_positioning_fails(self):
+        log = FakeSecurityLog([FakeEvent(logon_inserts())])
+        log.patch(self)
+        log.fail_next_read = pywintypes.error(1500, "ReadEventLog", "The event log file is corrupted.")
+        with self.assertRaises(pywintypes.error):
+            OPEService.open_security_log()
+        self.assertEqual((log.opened, log.closed), (1, 1))
+
 
 class ShutdownTests(ServiceTestCase):
 
@@ -519,6 +653,98 @@ class ShutdownTests(ServiceTestCase):
         text = self.log_text()
         self.assertIn("Thread hasn't exited yet (OPECommandQueueThread)", text)
         self.assertIn("OPEService Fully Stopped", text)
+
+
+class ServiceControlTests(ServiceTestCase):
+    """Controls the SCM sends to the service, dispatched the way pywin32 does it."""
+
+    # Power broadcast event types (winuser.h)
+    PBT_APMSUSPEND = 0x4
+    PBT_APMRESUMESUSPEND = 0x7
+    PBT_APMPOWERSTATUSCHANGE = 0xA
+    PBT_APMRESUMEAUTOMATIC = 0x12
+    PBT_POWERSETTINGCHANGE = 0x8013
+
+    def setUp(self):
+        super().setUp()
+        self.device_event_ran = threading.Event()
+        OPEService._COMMANDS_TO_RUN["device_event"] = {
+            "cmd": self.device_event_ran.set, "timer": -1}
+        self.inst = self.new_service()
+
+    def control(self, control, event_type=0, data=None):
+        return self.inst.ServiceCtrlHandlerEx(control, event_type, data)
+
+    def fire_pending_device_event(self):
+        # Pretend the debounce delay has passed, then run the scheduled check.
+        OPEService._LAST_DEVICE_EVENT -= OPEService._DEVICE_EVENT_DELAY + 1
+        OPEService.check_device_event_queue()
+
+    def test_accepted_controls(self):
+        self.assertEqual(self.inst.GetAcceptedControls(),
+                         win32service.SERVICE_ACCEPT_STOP
+                         | win32service.SERVICE_ACCEPT_PARAMCHANGE
+                         | win32service.SERVICE_ACCEPT_NETBINDCHANGE
+                         | win32service.SERVICE_ACCEPT_HARDWAREPROFILECHANGE
+                         | win32service.SERVICE_ACCEPT_POWEREVENT
+                         | win32service.SERVICE_ACCEPT_SESSIONCHANGE)
+
+    def test_service_is_not_pausable(self):
+        # Advertising pause/continue enables Pause in services.msc and `sc pause`, which
+        # pywin32 dispatches to SvcPause - a method this service doesn't have.
+        self.assertFalse(self.inst.GetAcceptedControls() & win32service.SERVICE_ACCEPT_PAUSE_CONTINUE)
+
+    def test_every_advertised_control_has_a_handler(self):
+        accepted = self.inst.GetAcceptedControls()
+        handlers = {
+            win32service.SERVICE_ACCEPT_STOP: ("SvcStop",),
+            win32service.SERVICE_ACCEPT_PAUSE_CONTINUE: ("SvcPause", "SvcContinue"),
+            win32service.SERVICE_ACCEPT_SHUTDOWN: ("SvcShutdown",),
+        }
+        for flag, methods in handlers.items():
+            if accepted & flag:
+                for method in methods:
+                    self.assertTrue(hasattr(self.inst, method),
+                                    "control 0x%x is accepted but %s is missing" % (flag, method))
+
+    def test_no_power_event_raises(self):
+        for event_type in (self.PBT_APMSUSPEND, self.PBT_APMRESUMESUSPEND,
+                           self.PBT_APMPOWERSTATUSCHANGE, self.PBT_APMRESUMEAUTOMATIC,
+                           self.PBT_POWERSETTINGCHANGE):
+            with self.subTest(event_type=hex(event_type)):
+                self.control(win32service.SERVICE_CONTROL_POWEREVENT, event_type)
+        self.assertIn("A power event", self.log_text())
+
+    def test_resume_queues_a_debounced_device_event(self):
+        self.control(win32service.SERVICE_CONTROL_POWEREVENT, self.PBT_APMRESUMEAUTOMATIC)
+        self.assertTrue(OPEService._DEVICE_EVENT_NEEDED)
+        # Not run straight away - it waits out the debounce delay like a USB event.
+        OPEService.check_device_event_queue()
+        self.assertFalse(self.device_event_ran.wait(1))
+        self.fire_pending_device_event()
+        self.assertTrue(self.device_event_ran.wait(5), "device_event never ran after resume")
+        self.assertFalse(OPEService._DEVICE_EVENT_NEEDED)
+
+    def test_battery_and_suspend_events_do_not_queue_a_device_event(self):
+        for event_type in (self.PBT_APMPOWERSTATUSCHANGE, self.PBT_APMSUSPEND,
+                           self.PBT_POWERSETTINGCHANGE):
+            self.control(win32service.SERVICE_CONTROL_POWEREVENT, event_type)
+        self.assertFalse(OPEService._DEVICE_EVENT_NEEDED)
+        self.assertNotIn("device_event", OPEService._COMMAND_QUEUE)
+
+    def test_usb_device_event_is_still_debounced(self):
+        with mock.patch.object(svc_module.win32gui_struct, "UnpackDEV_BROADCAST",
+                               lambda data: "usb-device"):
+            self.control(win32service.SERVICE_CONTROL_DEVICEEVENT, 0x8000, b"")
+        self.assertTrue(OPEService._DEVICE_EVENT_NEEDED)
+        self.assertEqual(OPEService._LAST_DEVICE_EVENT_PARAMS, (0x8000, "usb-device"))
+        self.assertFalse(self.device_event_ran.wait(1))
+        self.fire_pending_device_event()
+        self.assertTrue(self.device_event_ran.wait(5), "device_event never ran after USB event")
+
+    def test_session_change_is_logged(self):
+        self.control(win32service.SERVICE_CONTROL_SESSIONCHANGE, 0x5, (2,))
+        self.assertIn("Login event detected", self.log_text())
 
 
 class LoggerReliabilityTests(unittest.TestCase):
@@ -619,6 +845,14 @@ class ServiceHarnessIntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(r["thread_restart_logged"], 2)
         self.assertLessEqual(r["thread_restart_logged"], 4)
         self.assertEqual(r["fully_stopped"], 1)
+
+    def test_resume_from_sleep_runs_device_event(self):
+        r = self.run_harness("--seconds", "8", "--resume-at", "2")
+        self.assert_healthy_run(r)
+        self.assertEqual(r["control_errors"], [])
+        self.assertEqual(r["power_event_logged"], 1)
+        self.assertEqual(r["device_event_run"], 1)
+        self.assertEqual(r["error_lines"], 0)
 
 
 if __name__ == "__main__":
