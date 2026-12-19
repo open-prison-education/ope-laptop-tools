@@ -80,7 +80,7 @@ A comprehensive command-line management utility that handles system configuratio
 
 ### 3. OPEService (`OPEService.exe`)
 
-A Windows service that runs in the background to maintain system security and compliance.
+A Windows service that runs in the background to maintain system security and compliance. See [`opeService/README.md`](opeService/README.md) for how it works, its settings, and how to test it.
 
 **Key Features:**
 - Monitors USB device connections
@@ -207,6 +207,16 @@ cd credential
 ```
 
 **Output:** All built applications are located in the `dist` directory.
+
+### Testing OPEService
+
+Run before building a new `OPEService.exe`:
+
+```powershell
+python -m unittest discover -s opeService\tests -v
+```
+
+The tests are safe on a laptop with OPEService installed: logs go to a temp folder, the registry and Security event log are faked, and no `mgmt.exe` command is run. They include runs of the real service class in pywin32 debug mode (the same path as `OPEService.exe debug`) through `opeService\tests\run_service_harness.py`, which can also be run by hand, e.g. `--force-race` to replay the startup race from the 26.7.30 bug or `--crash-worker-at 3` to check that a worker crash is logged and the thread is restarted.
 
 ---
 

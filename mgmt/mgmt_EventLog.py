@@ -3,6 +3,7 @@ import os
 import servicemanager
 import logging
 import logging.handlers
+import threading
 import weakref
 
 import traceback
@@ -61,6 +62,8 @@ class EventLog:
         self.log_messages = []
         # Queue for win messages - save up and log at the end
         self.log_messages_win = []
+        # Several threads log at once - guards both queues so lines aren't lost or duplicated
+        self._queue_lock = threading.RLock()
 
         # Log levels = 1 - error(only), 2 - warnings, 3 - info, 4 - debug (all)
         self.log_level = 3
@@ -232,25 +235,26 @@ class EventLog:
         #msg = strip_color_codes(msg)
         #msg = translate_color_codes(msg)
         msg_entry = dict(msg=msg, is_error=is_error, show_in_event_log=show_in_event_log)
-        self.log_messages.append(msg_entry)
-        self.log_messages_win.append(msg_entry)
+        with self._queue_lock:
+            self.log_messages.append(msg_entry)
+            self.log_messages_win.append(msg_entry)
 
-        # If there are messages waiting, log them.
-        m_queue = self.log_messages.copy()
-        self.log_messages.clear()
+            # If there are messages waiting, log them.
+            m_queue = self.log_messages.copy()
+            self.log_messages.clear()
 
-        if self.logger:
-            try:
-                for m in m_queue:
-                    if m["is_error"]:
-                        self.logger.error(m["msg"])
-                    else:
-                        self.logger.info(m["msg"])
-            except Exception as ex:
-                print("Error writing to service log!\n" + str(ex))
-        else:
-            # No logger? Print to the console
-            print("(console) " + self.service_name + ": " + msg)
+            if self.logger:
+                try:
+                    for m in m_queue:
+                        if m["is_error"]:
+                            self.logger.error(m["msg"])
+                        else:
+                            self.logger.info(m["msg"])
+                except Exception as ex:
+                    print("Error writing to service log!\n" + str(ex))
+            else:
+                # No logger? Print to the console
+                print("(console) " + self.service_name + ": " + msg)
 
         # if self.win_logger:
         #     try:
@@ -286,13 +290,14 @@ class EventLog:
             print("NO WIN LOG LINES FOUND!")
             return False
 
-        if len(lines) < 1:
-            # Nothing to log?
-            #print("No Lines?!")
-            return True
+        with self._queue_lock:
+            if len(lines) < 1:
+                # Nothing to log?
+                #print("No Lines?!")
+                return True
 
-        cp_lines = lines.copy()
-        lines.clear()
+            cp_lines = lines.copy()
+            lines.clear()
 
         # Build up the output from the logs
         output = ""

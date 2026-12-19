@@ -7,6 +7,8 @@ import socket
 
 import win32evtlog
 import win32ts
+import pywintypes
+import winerror
 import win32timezone
 import traceback
 import threading
@@ -48,6 +50,33 @@ from common.color import p, set_log_level, get_log_level
 from mgmt.mgmt_RegistrySettings import RegistrySettings
 
 
+def log_critical(msg):
+    # For failures that stop the service from doing its job. Goes to ope-service.log
+    # and straight to the Windows Application event log, so it is visible even if
+    # nothing else ever flushes the queued event log messages.
+    p("}}rb" + msg + "}}xx", log_level=1, is_error=True)
+    try:
+        servicemanager.LogErrorMsg("OPEService: " + msg)
+    except Exception as ex:
+        p("Unable to write critical error to the Windows event log: " + str(ex), log_level=2)
+
+
+def _log_unhandled_thread_exception(args):
+    # An uncaught exception in a thread only goes to stderr, which win32traceutil
+    # sends to the win32trace channel - it would never reach ope-service.log.
+    try:
+        if not issubclass(args.exc_type, SystemExit):
+            thread_name = args.thread.name if args.thread is not None else "unknown"
+            log_critical("Unhandled exception in thread " + thread_name + "\n" +
+                "".join(traceback.format_exception(
+                    args.exc_type, args.exc_value, args.exc_traceback)))
+    except Exception:
+        pass
+    threading.__excepthook__(args)
+
+threading.excepthook = _log_unhandled_thread_exception
+
+
 class OPEService(win32serviceutil.ServiceFramework):
     _svc_name_ = 'OPEService'
     _svc_display_name_ = 'OPEService'
@@ -69,6 +98,9 @@ class OPEService(win32serviceutil.ServiceFramework):
 
     # GUID to subscribe to - we wan't USB events
     GUID_DEVINTERFACE_USB_DEVICE = "{A5DCBF10-6530-11D2-901F-00C04FB951ED}"
+
+    # Power events that mean we just woke up - devices may have changed while asleep.
+    _RESUME_POWER_EVENTS = (win32con.PBT_APMRESUMESUSPEND, win32con.PBT_APMRESUMEAUTOMATIC)
     
     # Track last time the command was run
     _COMMAND_NEXT_RUN_TIMES = {}
@@ -80,6 +112,29 @@ class OPEService(win32serviceutil.ServiceFramework):
 
     # Thread that monitors login events from windows
     _MONITOR_LOGIN_THREAD = None
+
+    # Long running threads: (class attribute holding the handle, thread name, method)
+    _WORKER_THREADS = (
+        ("_COMMAND_QUEUE_THREAD", "OPECommandQueueThread", "command_queue_thread"),
+        ("_MONITOR_LOGIN_THREAD", "MonitorLoginThread", "monitor_login_events_thread"),
+    )
+
+    # Watchdog - restart a dead worker thread at most once per this many seconds
+    _THREAD_RESTART_MIN_INTERVAL_SEC = 60
+    # thread name -> time.monotonic() of the last restart
+    _LAST_THREAD_RESTART = {}
+    _THREAD_RESTART_COUNTS = {}
+
+    # Max time for one mgmt command before subprocess.run gives up
+    _COMMAND_TIMEOUT_SEC = 10*60
+    # How often the command queue thread logs that it is alive
+    _HEARTBEAT_INTERVAL_SEC = 10*60
+    # Command queue thread is alive but hasn't looped for this long = stuck
+    _COMMAND_QUEUE_STALL_SEC = _COMMAND_TIMEOUT_SEC + 5*60
+    # time.monotonic() at the top of the command queue thread's last loop pass
+    _COMMAND_QUEUE_LAST_ACTIVITY = None
+    _COMMAND_QUEUE_LAST_COMMAND = None
+    _LAST_STALL_WARNING = None
 
     # Threads that are currently running
     #_RUNNING_COMMAND_THREADS = {}
@@ -307,171 +362,294 @@ class OPEService(win32serviceutil.ServiceFramework):
             # Shouldn't be scheduling a command that doesn't exist?
             p("Trying to schedule a bad command to run? " + command_name, log_level=1)
 
+    @staticmethod
+    def open_security_log():
+        # Open the Security event log positioned at its newest record, so the
+        # sequential reads that follow only return events written from now on.
+        handle = win32evtlog.OpenEventLog('localhost', 'Security')
+        try:
+            total = win32evtlog.GetNumberOfEventLogRecords(handle)
+            if total > 0:
+                newest = win32evtlog.GetOldestEventLogRecord(handle) + total - 1
+                # Returns the newest existing record - old news, so it is dropped
+                win32evtlog.ReadEventLog(handle,
+                    win32evtlog.EVENTLOG_SEEK_READ | win32evtlog.EVENTLOG_FORWARDS_READ, newest)
+        except Exception:
+            win32evtlog.CloseEventLog(handle)
+            raise
+        return handle
+
     def monitor_login_events_thread(self):
-        server = 'localhost'  # Can be 'localhost' or the name of a remote computer
-        logtype = 'Security'
         event_id = 4624  # Event ID for successful login
 
-        # Open a handle to the Security event log
-        handle = win32evtlog.OpenEventLog(server, logtype)
-        #p(f"Thread Handle: {handle}", log_level=3)
-        # Make sure to flush logs to the win event log system
-        #LOGGER.flush_win_logs()
-        flags = win32evtlog.EVENTLOG_BACKWARDS_READ | win32evtlog.EVENTLOG_SEQUENTIAL_READ
+        handle = None
+        crashed = False
+        try:
+            handle = OPEService.open_security_log()
+            #p(f"Thread Handle: {handle}", log_level=3)
+            # Make sure to flush logs to the win event log system
+            #LOGGER.flush_win_logs()
+            # Must read forwards: a backwards read stops at the oldest record and
+            # never returns events written after that.
+            flags = win32evtlog.EVENTLOG_FORWARDS_READ | win32evtlog.EVENTLOG_SEQUENTIAL_READ
 
-        p("Monitor login thread running....", log_level=3)
-        while self.isAlive is True:
-            try:
-                events = win32evtlog.ReadEventLog(handle, flags, 0)
-                for event in events:
-                    #p(f"got login event...{event}", log_level=3)
+            p("Monitor login thread running....", log_level=3)
+            while self.isAlive is True:
+                try:
+                    events = win32evtlog.ReadEventLog(handle, flags, 0)
+                    for event in events:
+                        #p(f"got login event...{event}", log_level=3)
 
-                    event_info = {}
-                    event_info["TimeGenerated"] = event.TimeGenerated
-                    event_info["SourceName"] = event.SourceName
-                    event_info["EventID"] = event.EventID
-                    event_info["EventType"] = event.EventType
-                    event_info["RecordNumber"] = event.RecordNumber
-                    event_info["Sid"] = event.Sid
-                    event_info["StringInserts"] = event.StringInserts
-                    event_info["Category"] = event.EventCategory
-                    event_info["ComputerName"] = event.ComputerName
-                    event_info["Data"] = event.Data
-                    event_info["EventID"] = event.EventID
-                    event_info["EventCategory"] = event.EventCategory
-                    event_info["LogonType"] = "2"
+                        event_info = {}
+                        event_info["TimeGenerated"] = event.TimeGenerated
+                        event_info["SourceName"] = event.SourceName
+                        event_info["EventID"] = event.EventID
+                        event_info["EventType"] = event.EventType
+                        event_info["RecordNumber"] = event.RecordNumber
+                        event_info["Sid"] = event.Sid
+                        event_info["StringInserts"] = event.StringInserts
+                        event_info["Category"] = event.EventCategory
+                        event_info["ComputerName"] = event.ComputerName
+                        event_info["Data"] = event.Data
+                        event_info["EventID"] = event.EventID
+                        event_info["EventCategory"] = event.EventCategory
+                        event_info["LogonType"] = "2"
 
-                    string_inserts = event.StringInserts
+                        string_inserts = event.StringInserts
 
 
-                    if len(string_inserts) >= 20:
-                        # If LogonType == 5 - it is a service logon - ignore it
-                        # 2 - interactive, 7 - unlock, 10 - remote, 11 - cachedinteractive
-                        # LogonType 2: Interactive (A user logged on to this computer locally)
-                        # LogonType 3: Network (A user or computer logged on to this computer from the network)
-                        # LogonType 4: Batch (Batch logon type is used by batch servers, where processes may be executing on behalf of a user without their direct intervention)
-                        # LogonType 5: Service (A service was started by the Service Control Manager)
-                        # LogonType 7: Unlock (This workstation was unlocked)
-                        # LogonType 8: NetworkCleartext (A user logged on to this computer from the network using a cleartext password)
-                        # LogonType 9: NewCredentials (A caller has cloned its current token and specified new credentials for outbound connections)
-                        # LogonType 10: RemoteInteractive (A user logged on to this computer remotely using Terminal Services or Remote Desktop)
-                        # LogonType 11: CachedInteractive (A user logged on to this computer with network credentials that were stored locally on the computer)
-                        #p(f"SubjectUserSid: {string_inserts[0]}")
-                        event_info["SubjectUserSid"] = string_inserts[0]
-                        #p(f"SubjectUserName: {string_inserts[1]}")
-                        event_info["SubjectUserName"] = string_inserts[1]
-                        #p(f"SubjectDomainName: {string_inserts[2]}")
-                        event_info["SubjectDomainName"] = string_inserts[2]
-                        #p(f"SubjectLogonId: {string_inserts[3]}")
-                        event_info["SubjectLogonId"] = string_inserts[3]
-                        #p(f"TargetUserSid: {string_inserts[4]}")
-                        event_info["TargetUserSid"] = string_inserts[4]
-                        #p(f"TargetUserName: {string_inserts[5]}")
-                        event_info["TargetUserName"] = string_inserts[5]
-                        #p(f"TargetDomainName: {string_inserts[6]}")
-                        event_info["TargetDomainName"] = string_inserts[6]
-                        #p(f"TargetLogonId: {string_inserts[7]}")
-                        event_info["TargetLogonId"] = string_inserts[7]
-                        #p(f"LogonType: {string_inserts[8]}")
-                        event_info["LogonType"] = string_inserts[8]
-                        #p(f"LogonProcessName: {string_inserts[9]}")
-                        event_info["LogonProcessName"] = string_inserts[9]
-                        #p(f"AuthenticationPackageName: {string_inserts[10]}")
-                        event_info["AuthenticationPackageName"] = string_inserts[10]
-                        #p(f"WorkstationName: {string_inserts[11]}")
-                        event_info["WorkstationName"] = string_inserts[11]
-                        #p(f"LogonGuid: {string_inserts[12]}")
-                        event_info["LogonGuid"] = string_inserts[12]
-                        #p(f"TransmittedServices: {string_inserts[13]}")
-                        event_info["TransmittedServices"] = string_inserts[13]
-                        #p(f"LmPackageName: {string_inserts[14]}")
-                        event_info["LmPackageName"] = string_inserts[14]
-                        #p(f"KeyLength: {string_inserts[15]}")
-                        event_info["KeyLength"] = string_inserts[15]
-                        #p(f"ProcessId: {string_inserts[16]}")
-                        event_info["ProcessId"] = string_inserts[16]
-                        #p(f"ProcessName: {string_inserts[17]}")
-                        event_info["ProcessName"] = string_inserts[17]
-                        #p(f"IpAddress: {string_inserts[18]}")
-                        event_info["IpAddress"] = string_inserts[18]
-                        #p(f"IpPort: {string_inserts[19]}")
-                        event_info["IpPort"] = string_inserts[19]
+                        if string_inserts is not None and len(string_inserts) >= 20:
+                            # If LogonType == 5 - it is a service logon - ignore it
+                            # 2 - interactive, 7 - unlock, 10 - remote, 11 - cachedinteractive
+                            # LogonType 2: Interactive (A user logged on to this computer locally)
+                            # LogonType 3: Network (A user or computer logged on to this computer from the network)
+                            # LogonType 4: Batch (Batch logon type is used by batch servers, where processes may be executing on behalf of a user without their direct intervention)
+                            # LogonType 5: Service (A service was started by the Service Control Manager)
+                            # LogonType 7: Unlock (This workstation was unlocked)
+                            # LogonType 8: NetworkCleartext (A user logged on to this computer from the network using a cleartext password)
+                            # LogonType 9: NewCredentials (A caller has cloned its current token and specified new credentials for outbound connections)
+                            # LogonType 10: RemoteInteractive (A user logged on to this computer remotely using Terminal Services or Remote Desktop)
+                            # LogonType 11: CachedInteractive (A user logged on to this computer with network credentials that were stored locally on the computer)
+                            #p(f"SubjectUserSid: {string_inserts[0]}")
+                            event_info["SubjectUserSid"] = string_inserts[0]
+                            #p(f"SubjectUserName: {string_inserts[1]}")
+                            event_info["SubjectUserName"] = string_inserts[1]
+                            #p(f"SubjectDomainName: {string_inserts[2]}")
+                            event_info["SubjectDomainName"] = string_inserts[2]
+                            #p(f"SubjectLogonId: {string_inserts[3]}")
+                            event_info["SubjectLogonId"] = string_inserts[3]
+                            #p(f"TargetUserSid: {string_inserts[4]}")
+                            event_info["TargetUserSid"] = string_inserts[4]
+                            #p(f"TargetUserName: {string_inserts[5]}")
+                            event_info["TargetUserName"] = string_inserts[5]
+                            #p(f"TargetDomainName: {string_inserts[6]}")
+                            event_info["TargetDomainName"] = string_inserts[6]
+                            #p(f"TargetLogonId: {string_inserts[7]}")
+                            event_info["TargetLogonId"] = string_inserts[7]
+                            #p(f"LogonType: {string_inserts[8]}")
+                            event_info["LogonType"] = string_inserts[8]
+                            #p(f"LogonProcessName: {string_inserts[9]}")
+                            event_info["LogonProcessName"] = string_inserts[9]
+                            #p(f"AuthenticationPackageName: {string_inserts[10]}")
+                            event_info["AuthenticationPackageName"] = string_inserts[10]
+                            #p(f"WorkstationName: {string_inserts[11]}")
+                            event_info["WorkstationName"] = string_inserts[11]
+                            #p(f"LogonGuid: {string_inserts[12]}")
+                            event_info["LogonGuid"] = string_inserts[12]
+                            #p(f"TransmittedServices: {string_inserts[13]}")
+                            event_info["TransmittedServices"] = string_inserts[13]
+                            #p(f"LmPackageName: {string_inserts[14]}")
+                            event_info["LmPackageName"] = string_inserts[14]
+                            #p(f"KeyLength: {string_inserts[15]}")
+                            event_info["KeyLength"] = string_inserts[15]
+                            #p(f"ProcessId: {string_inserts[16]}")
+                            event_info["ProcessId"] = string_inserts[16]
+                            #p(f"ProcessName: {string_inserts[17]}")
+                            event_info["ProcessName"] = string_inserts[17]
+                            #p(f"IpAddress: {string_inserts[18]}")
+                            event_info["IpAddress"] = string_inserts[18]
+                            #p(f"IpPort: {string_inserts[19]}")
+                            event_info["IpPort"] = string_inserts[19]
+                        else:
+                            p(f"Event does not contain all expected fields. \n{string_inserts}", log_level=5)
+                            continue
+
+                        if event.EventID == event_id and (event_info["LogonType"] in ["2", "7", "10", "11"]):
+                            p(f"*** Interactive Login event detected.\n{event_info}", log_level=3)
+                            UserAccounts.ProcessLogonEvent(event_info)
+                            
+                            
+                except pywintypes.error as e:
+                    if e.winerror != winerror.ERROR_EVENTLOG_FILE_CHANGED:
+                        p("}}rbAn error occurred trying to check for login events: " + f"{e}" + "}}xx")
                     else:
-                        p(f"Event does not contain all expected fields. \n{string_inserts}", log_level=5)
-                        continue
-
-                    if event.EventID == event_id and (event_info["LogonType"] in ["2", "7", "10", "11"]):
-                        p(f"*** Interactive Login event detected.\n{event_info}", log_level=3)
-                        UserAccounts.ProcessLogonEvent(event_info)
-                        
-                        
-            except Exception as e:
-                p("}}rbAn error occurred trying to check for login events: " + f"{e}" + "}}xx")
-        
-            # Slight pause to slow the loop down
-            time.sleep(0.5)
-
-        if not handle is None:
-            p("Closing event log handle...", log_level=3)
-            win32evtlog.CloseEventLog(handle)
-            handle = None
-        p("Monitor login thread exiting...", log_level=3)
+                        # The log was cleared - this handle will fail every read from now on
+                        p("}}ynSecurity event log was cleared - reopening it}}xx", log_level=2)
+                        try:
+                            win32evtlog.CloseEventLog(handle)
+                        except Exception as ex:
+                            p("Error closing event log handle: " + str(ex), log_level=2)
+                        handle = None
+                        handle = OPEService.open_security_log()
+                except Exception as e:
+                    p("}}rbAn error occurred trying to check for login events: " + f"{e}" + "}}xx")
+            
+                # Slight pause to slow the loop down
+                time.sleep(0.5)
+        except Exception:
+            crashed = True
+            log_critical("Monitor login thread crashed - login events will not be " +
+                "processed until it is restarted\n" + traceback.format_exc())
+        finally:
+            if not handle is None:
+                p("Closing event log handle...", log_level=3)
+                try:
+                    win32evtlog.CloseEventLog(handle)
+                except Exception as ex:
+                    p("Error closing event log handle: " + str(ex), log_level=2)
+                handle = None
+            self.log_thread_exit("Monitor login thread", crashed)
         return True
 
     def command_queue_thread(self):
         # Pick commands off the queue and run them.
         p("Command queue thread running...", log_level=3)
-        while self.isAlive is True:
-            try:
-                # See if we are paused during an update.
-                last_update_time = RegistrySettings.get_reg_value(
-                    value_name="upgrade_started",
-                    default=-1
-                )
-                curr_time = time.time()
-                max_upgrade_time = 10*60  # 10 mins
-                paused = False
-                if last_update_time == -1:
-                    # Not paused.
+        crashed = False
+        commands_run = 0
+        last_heartbeat = None
+        try:
+            while self.isAlive is True:
+                OPEService._COMMAND_QUEUE_LAST_ACTIVITY = time.monotonic()
+                try:
+                    # See if we are paused during an update.
+                    last_update_time = RegistrySettings.get_reg_value(
+                        value_name="upgrade_started",
+                        default=-1
+                    )
+                    curr_time = time.time()
+                    max_upgrade_time = 10*60  # 10 mins
                     paused = False
-                elif curr_time - last_update_time > max_upgrade_time:
-                    # Upgrade taking too long?
-                    p("CQT-Upgrade taking too long, resuming commands.", log_level=3)
-                    paused = False
-                    # Reset the registry key
-                    RegistrySettings.set_reg_value(value_name="upgrade_started", value=-1)
-                elif curr_time - last_update_time < max_upgrade_time:
-                    paused = True
-                    # Waiting for update to finish, skip commands
-                    if RegistrySettings.is_timer_expired(timer_name="service_paused_timer", time_span=120):
-                        p("CQT-Paused waiting for upgrade to finish...", log_level=3)
+                    if last_update_time == -1:
+                        # Not paused.
+                        paused = False
+                    elif curr_time - last_update_time > max_upgrade_time:
+                        # Upgrade taking too long?
+                        p("CQT-Upgrade taking too long, resuming commands.", log_level=3)
+                        paused = False
+                        # Reset the registry key
+                        RegistrySettings.set_reg_value(value_name="upgrade_started", value=-1)
+                    elif curr_time - last_update_time < max_upgrade_time:
+                        paused = True
+                        # Waiting for update to finish, skip commands
+                        if RegistrySettings.is_timer_expired(timer_name="service_paused_timer", time_span=120):
+                            p("CQT-Paused waiting for upgrade to finish...", log_level=3)
 
-                # Grab the next command
-                if not paused is True and len(OPEService._COMMAND_QUEUE) > 0:
-                    # Get the command from the queue and remove it
-                    key, cmd_obj = OPEService._COMMAND_QUEUE.popitem(last=False)
-                    command_name = cmd_obj['command_name']
-                    command_args = cmd_obj['args']
-                    p("Command queue thread popped command: " + str(command_name), log_level=5)
+                    # Grab the next command
+                    if not paused is True and len(OPEService._COMMAND_QUEUE) > 0:
+                        # Get the command from the queue and remove it
+                        key, cmd_obj = OPEService._COMMAND_QUEUE.popitem(last=False)
+                        command_name = cmd_obj['command_name']
+                        command_args = cmd_obj['args']
+                        p("Command queue thread popped command: " + str(command_name), log_level=5)
 
-                    # Reset timer so it doesn't run again for a bit
-                    self.reset_next_command_run_time(command_name)
+                        # Reset timer so it doesn't run again for a bit
+                        self.reset_next_command_run_time(command_name)
 
-                    # Execute this command
-                    self.execute_command(
-                        command_name=command_name,
-                        args=command_args)
-                
-            except Exception as ex:
-                p("}}rbUnknown Exception! command_queue_thread " + \
-                    "}}xx\n" + str(ex) + "\n" + \
-                    traceback.format_exc(), log_level=1)
-                            
-            # Slight pause to slow the loop down
-            time.sleep(0.5)
+                        # Execute this command
+                        OPEService._COMMAND_QUEUE_LAST_COMMAND = command_name
+                        commands_run += 1
+                        self.execute_command(
+                            command_name=command_name,
+                            args=command_args)
 
-        p("Command queue thread exiting...", log_level=3)
+                    # First pass logs right away, so the log shows the loop is running
+                    now = time.monotonic()
+                    if last_heartbeat is None or \
+                            now - last_heartbeat >= OPEService._HEARTBEAT_INTERVAL_SEC:
+                        p("Command queue heartbeat: " + str(commands_run) +
+                            " commands run since the last heartbeat, " +
+                            str(len(OPEService._COMMAND_QUEUE)) + " queued" +
+                            (", paused waiting for upgrade" if paused is True else ""),
+                            log_level=3)
+                        last_heartbeat = now
+                        commands_run = 0
+                    
+                except Exception as ex:
+                    p("}}rbUnknown Exception! command_queue_thread " + \
+                        "}}xx\n" + str(ex) + "\n" + \
+                        traceback.format_exc(), log_level=1, is_error=True)
+                                
+                # Slight pause to slow the loop down
+                time.sleep(0.5)
+        except Exception:
+            crashed = True
+            log_critical("Command queue thread crashed - no commands will run " +
+                "until it is restarted\n" + traceback.format_exc())
+        finally:
+            self.log_thread_exit("Command queue thread", crashed)
         return True
+
+    def log_thread_exit(self, label, crashed):
+        if crashed:
+            p(label + " exiting after crash...", log_level=1, is_error=True)
+        elif self.isAlive is True:
+            # Threads only leave their loop normally once isAlive is False
+            log_critical(label + " exited unexpectedly while the service is running")
+        else:
+            p(label + " exiting...", log_level=3)
+
+    def start_worker_thread(self, handle_name, thread_name, target_name):
+        t = threading.Thread(target=getattr(self, target_name),
+            daemon=True,  # Make sure thread ends when service stops
+            name=thread_name
+            )
+        setattr(OPEService, handle_name, t)
+        t.start()
+        return t
+
+    def ensure_worker_threads(self):
+        # Watchdog - called from the main loop. Restart any worker thread that died.
+        for handle_name, thread_name, target_name in OPEService._WORKER_THREADS:
+            t = getattr(OPEService, handle_name)
+            if t is not None and t.is_alive():
+                continue
+            # Check isAlive after is_alive(): a thread that stopped because the
+            # service is stopping only exits after isAlive is already False.
+            if self.isAlive is not True:
+                continue
+
+            now = time.monotonic()
+            last_restart = OPEService._LAST_THREAD_RESTART.get(thread_name)
+            if last_restart is not None and \
+                    now - last_restart < OPEService._THREAD_RESTART_MIN_INTERVAL_SEC:
+                continue
+            # Record the attempt before starting, so a start that throws is rate limited too
+            OPEService._LAST_THREAD_RESTART[thread_name] = now
+            restart_count = OPEService._THREAD_RESTART_COUNTS.get(thread_name, 0) + 1
+            OPEService._THREAD_RESTART_COUNTS[thread_name] = restart_count
+
+            log_critical(thread_name + " is not running - restarting it (restart #" +
+                str(restart_count) + " since the service started)")
+            self.start_worker_thread(handle_name, thread_name, target_name)
+
+    def check_command_queue_progress(self):
+        # Watchdog - a command queue thread that is alive but stuck is just as bad as a dead one.
+        t = OPEService._COMMAND_QUEUE_THREAD
+        last_activity = OPEService._COMMAND_QUEUE_LAST_ACTIVITY
+        if t is None or not t.is_alive() or last_activity is None:
+            return
+        now = time.monotonic()
+        stalled_for = now - last_activity
+        if stalled_for < OPEService._COMMAND_QUEUE_STALL_SEC:
+            return
+        last_warning = OPEService._LAST_STALL_WARNING
+        if last_warning is not None and \
+                now - last_warning < OPEService._HEARTBEAT_INTERVAL_SEC:
+            return
+        OPEService._LAST_STALL_WARNING = now
+        log_critical("Command queue thread has not made progress for " +
+            str(int(stalled_for)) + " seconds - commands are not running. Last command started: " +
+            str(OPEService._COMMAND_QUEUE_LAST_COMMAND))
     
     def run_command(self, command_name, args=None, force_run=False):
 
@@ -545,7 +723,7 @@ class OPEService(win32serviceutil.ServiceFramework):
                 log_level=3)
 
             # Run the command
-            timeout = 10*60 # 10 mins?
+            timeout = OPEService._COMMAND_TIMEOUT_SEC
             try:
                 # Log an error if the process doesn't return 0
                 # stdout=PIPE and stderr=STDOUT instead of capture_output=True
@@ -602,40 +780,33 @@ class OPEService(win32serviceutil.ServiceFramework):
             p("}}rbAnother instance of OPEService decteced?!?!? FIX}}xx")
         OPEService._svc_instance = self
 
-        # Make sure our command queue thread is running.
-        if OPEService._COMMAND_QUEUE_THREAD is None:
-            t = threading.Thread(target=self.command_queue_thread,
-                daemon=True,  # Make sure thread ends when service stops
-                name="OPECommandQueueThread"
-                )
-            t.start()
-        
-        # Make sure our thread to monitor logins is running
-        if OPEService._MONITOR_LOGIN_THREAD is None:
-            t = threading.Thread(target=self.monitor_login_events_thread,
-                daemon=True,  # Make sure thread ends when service stops
-                name="MonitorLoginThread"
-                )
-            t.start()
-
+        # Worker threads read isAlive as soon as they start, so it (and the stop
+        # event) must be set up before any thread is started.
+        self.isAlive = True
         try:
             # The signal that "stop" has been hit on the service
             self.hWaitStop = win32event.CreateEvent(None, 0, 0, None)
             
             # Why set socket timeout? Not sure - in all the examples
             socket.setdefaulttimeout(60)
-            self.isAlive = True
            
         except Exception as ex:
-            p("}}rnUnknonw Exception: }}xx\n" + str(ex))
+            log_critical("Unknown Exception during service init\n" + traceback.format_exc())
+
+        # Make sure the command queue and login monitor threads are running.
+        for handle_name, thread_name, target_name in OPEService._WORKER_THREADS:
+            t = getattr(OPEService, handle_name)
+            if t is None or not t.is_alive():
+                self.start_worker_thread(handle_name, thread_name, target_name)
 
     # Override the base class so we can accept additional device events.
     def GetAcceptedControls(self):
         # say we accept them all.
+        # Device events need no flag here - they arrive because of RegisterDeviceNotification.
+        # Don't add SERVICE_CONTROL_* codes: they are not SERVICE_ACCEPT_* bits.
         rc = win32serviceutil.ServiceFramework.GetAcceptedControls(self)
         rc |= win32service.SERVICE_ACCEPT_PARAMCHANGE \
               | win32service.SERVICE_ACCEPT_NETBINDCHANGE \
-              | win32service.SERVICE_CONTROL_DEVICEEVENT \
               | win32service.SERVICE_ACCEPT_HARDWAREPROFILECHANGE \
               | win32service.SERVICE_ACCEPT_POWEREVENT \
               | win32service.SERVICE_ACCEPT_SESSIONCHANGE
@@ -657,6 +828,14 @@ class OPEService(win32serviceutil.ServiceFramework):
         
         return
 
+    @staticmethod
+    def queue_device_event(event_type, info):
+        # Ask for a device_event run - check_device_event_queue fires it once the
+        # events have stopped for _DEVICE_EVENT_DELAY seconds.
+        OPEService._LAST_DEVICE_EVENT = time.time()
+        OPEService._LAST_DEVICE_EVENT_PARAMS = (event_type, info)
+        OPEService._DEVICE_EVENT_NEEDED = True
+
     # All extra events are sent via SvcOtherEx (SvcOther remains as a
     # function taking only the first args for backwards compat)
     def SvcOtherEx(self, control, event_type, data):
@@ -665,9 +844,7 @@ class OPEService(win32serviceutil.ServiceFramework):
         if control == win32service.SERVICE_CONTROL_DEVICEEVENT:
             info = win32gui_struct.UnpackDEV_BROADCAST(data)
             msg = "A device event occurred (queued up running scan_nics): %x - %s" % (event_type, info)
-            OPEService._LAST_DEVICE_EVENT = time.time()
-            OPEService._LAST_DEVICE_EVENT_PARAMS = (event_type, info)
-            OPEService._DEVICE_EVENT_NEEDED = True
+            OPEService.queue_device_event(event_type, info)
             # command will run when it is time
             p("-- Device Event Happended - queued device_event command for later " + msg, log_level=2)
             return
@@ -675,8 +852,11 @@ class OPEService(win32serviceutil.ServiceFramework):
         elif control == win32service.SERVICE_CONTROL_HARDWAREPROFILECHANGE:
             msg = "A hardware profile changed: type=%s, data=%s" % (event_type, data)
         elif control == win32service.SERVICE_CONTROL_POWEREVENT:
-            msg = "A power event: setting %s" % data
-            self.run_command("device_event", (event_type, info), force_run=True)
+            msg = "A power event: type=%x, setting %s" % (event_type, data)
+            # Battery level / AC changes are frequent on a laptop - only resume needs a rescan
+            if event_type in OPEService._RESUME_POWER_EVENTS:
+                OPEService.queue_device_event(event_type, data)
+                msg += " (resumed - queued device_event command for later)"
         elif control == win32service.SERVICE_CONTROL_SESSIONCHANGE:
             # data is a single elt tuple, but this could potentially grow
             # in the future if the win32 struct does
@@ -741,36 +921,22 @@ class OPEService(win32serviceutil.ServiceFramework):
                 p("}}ybUnable to log message:}}xx " + str(ex))
             
         except Exception as ex:
-            p("}}rbUnknown Exception: }}xx\n" + str(ex), log_level=1)
-            pass
+            log_critical("Unknown Exception in SvcDoRun - service main loop stopped\n" +
+                traceback.format_exc())
         
-        # try:
-        #     p("}}cn***** Cleaning up worker threads: " + \
-        #         str(len(self.running_command_threads)) + "}}xx", log_level=3)
-        #     for t in self.running_command_threads:
-        #         try:
-        #             t.join(3)
-        #             if t.is_alive():
-        #                 # Still alive? kill it
-        #                 p("}}rnThread hasn't exited yet (" + t.name + ")}}xx")
-        #                 t.stop()
-        #         except Exception as ex:
-        #             p("}}rnError trying to join thread!}}xx\n" + str(ex), log_level=1)
-        # except Exception as ex:
-        #     p("}}rb Unknown exception when shutting down threads }}xx\n" + \
-        #         str(ex), log_level=1)
-        # p("}}cn***** Threads cleaned up. *****}}xx", log_level=3)
-        try:
-            # Join the command queue thread
-            if not OPEService._COMMAND_QUEUE_THREAD is None:
-                OPEService._COMMAND_QUEUE_THREAD.join(3)
-                if OPEService._COMMAND_QUEUE_THREAD.is_alive():
-                    # Hard kill
-                    p("}}rnThread hasn't exited yet (" + OPEService._COMMAND_QUEUE_THREAD.name + ")}}xx")
-                    OPEService._COMMAND_QUEUE_THREAD.stop()
-        except Exception as ex:
-            p("}}rb Unknown exception when shutting down threads }}xx\n" + \
-                 str(ex), log_level=1)
+        # Wait for the worker threads to see isAlive = False and exit. They are daemon
+        # threads, so one still busy (e.g. in a long mgmt command) dies with the process.
+        for handle_name, thread_name, target_name in OPEService._WORKER_THREADS:
+            try:
+                t = getattr(OPEService, handle_name)
+                if t is not None:
+                    t.join(3)
+                    if t.is_alive():
+                        p("}}rnThread hasn't exited yet (" + t.name + ") - it will be " +
+                            "stopped when the service process exits}}xx", log_level=2)
+            except Exception as ex:
+                p("}}rb Unknown exception when shutting down threads }}xx\n" + \
+                     str(ex), log_level=1, is_error=True)
         p("}}cb***** OPEService Fully Stopped *****}}xx", log_level=1)
 
     def main(self):
@@ -780,6 +946,13 @@ class OPEService(win32serviceutil.ServiceFramework):
         # Loop until we get the "Stop" signal from the service
         while self.isAlive is True and rc != win32event.WAIT_OBJECT_0:
             try:
+                try:
+                    self.ensure_worker_threads()
+                    self.check_command_queue_progress()
+                except Exception as ex:
+                    p("}}rbError checking worker threads}}xx\n" + traceback.format_exc(),
+                        log_level=1, is_error=True)
+
                 # Decide if it is time to run each command yet.
                 for cmd in OPEService._COMMANDS_TO_RUN:
                     # run_command will check if it is time to run the command yet
@@ -792,9 +965,8 @@ class OPEService(win32serviceutil.ServiceFramework):
                 # Do we need a time sleep also?
                 # time.sleep(0.5)
             except Exception as ex:
-                p("}}rbFATAL ERROR - main loop blew up, this shouldn't happen.}}xx")
-                p("}}yb" + str(ex) + "}}xx")
-                p("}}yn" + traceback.format_exc() + "}}xx")
+                p("}}rbFATAL ERROR - main loop blew up, this shouldn't happen.}}xx\n" +
+                    str(ex) + "\n" + traceback.format_exc(), log_level=1, is_error=True)
 
         p("}}cnExiting main loop}}xx", log_level=3)
         
